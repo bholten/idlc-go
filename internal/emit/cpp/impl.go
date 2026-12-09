@@ -169,9 +169,10 @@ func emitImplMethodDecls(w io.Writer, m *sema.Model) parser.Visibility {
 
 		// Visibility transitions inside the method block (e.g. a
 		// `protected void _setClassName(...)` mid-class).
-		methVis := meth.Visibility
+		// A method with no visibility keyword is private.
+		methVis := meth.EffectiveVisibility()
 
-		if methVis != parser.VisDefault && methVis != currentVis {
+		if methVis != currentVis {
 			fmt.Fprintf(w, "%s:\n", methVis)
 			currentVis = methVis
 		}
@@ -244,6 +245,15 @@ func emitImplFields(w io.Writer, m *sema.Model) string {
 				fmt.Fprintf(w, "\tunsigned static %s %s;\n\n", signed, f.Name)
 				continue
 			}
+		}
+
+		// A plain `int`/`short` field declared with a default keeps it as
+		// an in-class initializer (HeaderMachine.addMember). Without this
+		// the member is left uninitialized — PlayerManager's
+		// `transient int playerLoggerLines = 0` is the corpus example.
+		if !f.Static && f.Default != "" && constInClass(f) {
+			fmt.Fprintf(w, "\t%s %s = %s;\n\n", sema.CppRenderFieldType(f, m.Registry), f.Name, f.Default)
+			continue
 		}
 
 		fmt.Fprintf(w, "\t%s%s %s;\n\n", prefix, sema.CppRenderFieldType(f, m.Registry), f.Name)
@@ -470,17 +480,22 @@ func emitImplSource(w io.Writer, m *sema.Model) {
 	emitImplGetStub(w, c)
 	emitImplOperatorCast(w, c)
 
-	if !c.IsRoot() {
-		idlNames := map[string]bool{}
+	// Lock-delegate bodies. The header declares each delegate the IDL
+	// did not declare itself; the bodies are emitted only when the IDL
+	// does not declare `lock` (ImplementationMachine.java gates all seven
+	// on `!hasMethodDirectly("lock")`). A class that takes over `lock` —
+	// ZoneServer — is managing its own locking, and gets none of them.
+	// Names the IDL declares are still skipped individually so we never
+	// define a method twice.
+	idlNames := map[string]bool{}
 
-		for _, mm := range c.Methods {
-			idlNames[mm.Name] = true
-		}
+	for _, mm := range c.Methods {
+		idlNames[mm.Name] = true
+	}
 
-		if !idlNames["lock"] {
-			emitLockDelegate(w, c, "lock", "bool doLock", "doLock")
-			emitLockDelegate(w, c, "lock", "ManagedObject* obj", "obj")
-		}
+	if !c.IsRoot() && !idlNames["lock"] {
+		emitLockDelegate(w, c, "lock", "bool doLock", "doLock")
+		emitLockDelegate(w, c, "lock", "ManagedObject* obj", "obj")
 
 		if !idlNames["rlock"] {
 			emitLockDelegate(w, c, "rlock", "bool doLock", "doLock")
@@ -1282,10 +1297,11 @@ type bodyCtx struct {
 	smartPtrNames []string // subset of classNames stored as Reference<X*>/ManagedReference<X*> — need
 	// `.get()` for `dynamic_cast<>` operand. Includes all non-@dereferenced fields and managed locals;
 	// excludes raw-pointer params and noPOD locals.
-	importedClasses []string       // unqualified imported class names — get .X → ::X
-	superImpl       string         // BaseImpl name for `super.method` → `BaseImpl::method` rewrite
-	superClass      string         // unqualified parent class name; entry point for inherited-field lookups
-	registry        *sema.Registry // optional; used to classify local-var class types and walk inheritance
+	importedClasses map[string]bool // unqualified names from this file's import/include directives — get .X → ::X
+	knownClasses    map[string]bool // every class the registry knows (shared, read-only) — also get .X → ::X
+	superImpl       string          // BaseImpl name for `super.method` → `BaseImpl::method` rewrite
+	superClass      string          // unqualified parent class name; entry point for inherited-field lookups
+	registry        *sema.Registry  // optional; used to classify local-var class types and walk inheritance
 }
 
 // makeBodyCtx builds the rewrite context for a method (or ctor) body.
@@ -1374,44 +1390,21 @@ func makeBodyCtx(m *sema.Model, params []sema.Param) bodyCtx {
 		ctx.classNames = append(ctx.classNames, p.Name)
 	}
 
-	addQName := func(qname string) {
-		if i := strings.LastIndex(qname, "."); i >= 0 {
-			ctx.importedClasses = append(ctx.importedClasses, qname[i+1:])
-		} else {
-			ctx.importedClasses = append(ctx.importedClasses, qname)
+	// Class names that take the static `Type.X → Type::X` rewrite: this
+	// file's `import`s and `include`s (e.g. `system.lang.Math` →
+	// `Math.sqrt(x)` → `Math::sqrt(x)`), plus every class the registry
+	// knows about — engine3 utilities like `Logger` and `System` appear
+	// in bodies without an explicit `import`. The registry's set is
+	// shared, not copied: this runs once per method body.
+	ctx.importedClasses = map[string]bool{}
+
+	for _, list := range [][]string{m.Imports, m.Includes} {
+		for _, qname := range list {
+			ctx.importedClasses[qname[strings.LastIndex(qname, ".")+1:]] = true
 		}
 	}
 
-	for _, qname := range m.Imports {
-		addQName(qname)
-	}
-
-	for _, qname := range m.Includes {
-		// `include`-directive types like `system.lang.Math` get the
-		// same `Type.X → Type::X` rewrite when used statically in a
-		// body (`Math.sqrt(x)` → `Math::sqrt(x)`).
-		addQName(qname)
-	}
-
-	// Add every class name the registry knows about — engine3
-	// utilities like `Logger`, `System`, etc. that appear in the body
-	// without an explicit `import` directive. The JAR's body rewriter
-	// catches these because it has full classpath visibility; we
-	// approximate with the registry's known-short-names set.
-	if m.Registry != nil {
-		seen := map[string]bool{}
-
-		for _, n := range ctx.importedClasses {
-			seen[n] = true
-		}
-
-		for _, n := range m.Registry.AllKnownShortNames() {
-			if !seen[n] {
-				ctx.importedClasses = append(ctx.importedClasses, n)
-				seen[n] = true
-			}
-		}
-	}
+	ctx.knownClasses = m.Registry.KnownShortNames()
 
 	return ctx
 }
@@ -1653,7 +1646,7 @@ func rewriteCodeSegment(seg string, ctx bodyCtx) string {
 	seg = rewriteChainedCallDot(seg)
 	seg = rewriteSuperDot(seg, ctx)
 	seg = rewriteClassDot(seg, ctx.classNames)
-	seg = rewriteImportedClassDot(seg, ctx.importedClasses)
+	seg = rewriteImportedClassDot(seg, ctx)
 	seg = rewritePrimitiveTypes(seg)
 	seg = rewriteCStyleCast(seg, ctx.registry, ctx.smartPtrNames)
 
@@ -1997,19 +1990,52 @@ func rewriteClassDot(line string, names []string) string {
 }
 
 // rewriteImportedClassDot rewrites `Name.X` → `Name::X` where `Name`
-// is one of the IDL's imported class names — `System.getTime()` →
-// `System::getTime()`. Static-method-call form in C++.
-func rewriteImportedClassDot(line string, names []string) string {
-	for _, n := range names {
-		re, ok := identRewriters["i:"+n]
-
-		if !ok {
-			re = regexp.MustCompile(`\b` + regexp.QuoteMeta(n) + `\b\.`)
-			identRewriters["i:"+n] = re
-		}
-
-		line = re.ReplaceAllString(line, n+"::")
+// is a class name — one of the IDL's imports/includes, or any class the
+// registry knows. `System.getTime()` → `System::getTime()`: the
+// static-method-call form in C++.
+//
+// One pass over the line: each whole identifier that is immediately
+// followed by `.` is looked up in the class-name sets. (This used to
+// run one regexp per known class name per line, which dominated
+// compile time on a full source tree.)
+func rewriteImportedClassDot(line string, ctx bodyCtx) string {
+	if !strings.Contains(line, ".") {
+		return line
 	}
 
-	return line
+	var b strings.Builder
+
+	b.Grow(len(line) + 8)
+
+	for i := 0; i < len(line); {
+		if !isIdentByte(line[i]) {
+			b.WriteByte(line[i])
+			i++
+
+			continue
+		}
+
+		j := i
+
+		for j < len(line) && isIdentByte(line[j]) {
+			j++
+		}
+
+		word := line[i:j]
+		b.WriteString(word)
+
+		if j < len(line) && line[j] == '.' && (ctx.importedClasses[word] || ctx.knownClasses[word]) {
+			b.WriteString("::")
+			j++
+		}
+
+		i = j
+	}
+
+	return b.String()
+}
+
+// isIdentByte reports whether c can appear in an identifier.
+func isIdentByte(c byte) bool {
+	return c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }

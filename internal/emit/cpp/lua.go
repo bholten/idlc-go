@@ -3,18 +3,24 @@ package cpp
 import (
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 
 	"github.com/bholten/idlc-go/internal/parser"
 	"github.com/bholten/idlc-go/internal/sema"
 )
 
+// The `Lua<Class>` wrapper is a port of the Java compiler's
+// LuaWrapperMachine: same method filter, same inheritance wiring, same
+// overload-dispatch tree, same lock guard. Where a comment cites a rule,
+// the Java source is the authority.
+
 // emitLuaHeader writes the `class Lua<Class>` wrapper declaration that
-// the JAR appends to the autogen header for `@lua`-annotated classes.
-// The wrapper is consumed by `Luna<LuaX>::Register(L)` registration
-// calls in hand-written code (DirectorManager.cpp). Layout:
+// is appended to the autogen header for `@lua`-annotated classes. The
+// wrapper is consumed by `Luna<LuaX>::Register(L)` registration calls
+// in hand-written code (DirectorManager.cpp). Layout:
 //
-//	class LuaFoo {
+//	class LuaFoo [: public LuaParent] {
 //	public:
 //	    static const char className[];
 //	    static Luna<LuaFoo>::RegType Register[];
@@ -24,15 +30,14 @@ import (
 //
 //	    int _setObject(lua_State *L);  // built-in
 //	    int _getObject(lua_State *L);  // built-in
-//	    int <method>(lua_State *L);     // one per public IDL method
+//	    int <method>(lua_State *L);     // one per wrapped IDL method
 //	    ...
 //
 //	    Reference<Foo*> realObject;
 //	};
 //
-// Includes only methods declared directly on this class (the IDL —
-// inherited methods aren't repeated in the wrapper). Constructors are
-// excluded; `_setObject`/`_getObject` are auto-generated.
+// When the direct parent is itself `@lua`, the wrapper derives from the
+// parent's wrapper so inherited methods stay callable from scripts.
 func emitLuaHeader(w io.Writer, m *sema.Model) {
 	if !m.Class.IsLua {
 		return
@@ -40,7 +45,12 @@ func emitLuaHeader(w io.Writer, m *sema.Model) {
 
 	c := m.Class
 
-	fmt.Fprintf(w, "class Lua%s {\n", c.Name)
+	if m.Registry.IsLuaClass(c.Base) {
+		fmt.Fprintf(w, "class Lua%s : public Lua%s {\n", c.Name, c.Base)
+	} else {
+		fmt.Fprintf(w, "class Lua%s {\n", c.Name)
+	}
+
 	fmt.Fprintf(w, "public:\n")
 	fmt.Fprintf(w, "\tstatic const char className[];\n")
 	fmt.Fprintf(w, "\tstatic Luna<Lua%s>::RegType Register[];\n\n", c.Name)
@@ -49,9 +59,7 @@ func emitLuaHeader(w io.Writer, m *sema.Model) {
 	fmt.Fprintf(w, "\tint _setObject(lua_State *L);\n")
 	fmt.Fprintf(w, "\tint _getObject(lua_State *L);\n")
 
-	methods := luaPublicMethods(c.Methods)
-
-	for _, meth := range methods {
+	for _, meth := range sema.LuaWrapperMethods(c.Methods) {
 		fmt.Fprintf(w, "\tint %s(lua_State *L);\n", meth.Name)
 	}
 
@@ -59,24 +67,10 @@ func emitLuaHeader(w io.Writer, m *sema.Model) {
 	fmt.Fprintf(w, "};\n\n")
 }
 
-// luaPublicMethods filters c.Methods to the Luna-wrapped subset: public
-// (or default-vis) methods, deduped by name to handle IDL overloads.
-func luaPublicMethods(methods []sema.Method) []sema.Method {
-	filtered := make([]sema.Method, 0, len(methods))
-
-	for _, m := range methods {
-		if luaIncludesMethod(m) {
-			filtered = append(filtered, m)
-		}
-	}
-
-	return dedupMethodsByName(filtered)
-}
-
 // emitLuaSource writes the out-of-line definitions for the `Lua<Class>`
 // wrapper: the className constant, Register array, ctor/dtor, the two
-// built-in `_setObject`/`_getObject`, then one body per public IDL
-// method. Inserted between Helper and POD source sections.
+// built-in `_setObject`/`_getObject`, then one body per wrapped method.
+// Inserted between Helper and POD source sections.
 func emitLuaSource(w io.Writer, m *sema.Model) {
 	if !m.Class.IsLua {
 		return
@@ -86,9 +80,20 @@ func emitLuaSource(w io.Writer, m *sema.Model) {
 
 	fmt.Fprintf(w, "const char Lua%s::className[] = \"Lua%s\";\n\n", c.Name, c.Name)
 
-	methods := luaPublicMethods(c.Methods)
+	methods := sema.LuaWrapperMethods(c.Methods)
 
 	fmt.Fprintf(w, "Luna<Lua%s>::RegType Lua%s::Register[] = {\n", c.Name, c.Name)
+
+	// Every `@lua` ancestor contributes its wrapped methods, root first,
+	// cast to this wrapper's member-pointer type. Luna only registers
+	// what is in this table, so without these rows a script holding a
+	// LuaChild could not call anything declared on the parent.
+	for _, anc := range m.Registry.LuaAncestors(c.Name) {
+		for _, name := range anc.Methods {
+			fmt.Fprintf(w, "\t{ %q, (int (Lua%s::*)(lua_State*)) &Lua%s::%s },\n", name, c.Name, anc.Name, name)
+		}
+	}
+
 	fmt.Fprintf(w, "\t{ \"_setObject\", &Lua%s::_setObject },\n", c.Name)
 	fmt.Fprintf(w, "\t{ \"_getObject\", &Lua%s::_getObject },\n", c.Name)
 
@@ -99,7 +104,12 @@ func emitLuaSource(w io.Writer, m *sema.Model) {
 	fmt.Fprintf(w, "\t{ 0, 0 }\n")
 	fmt.Fprintf(w, "};\n\n")
 
-	fmt.Fprintf(w, "Lua%s::Lua%s(lua_State *L) {\n", c.Name, c.Name)
+	if m.Registry.IsLuaClass(c.Base) {
+		fmt.Fprintf(w, "Lua%s::Lua%s(lua_State *L) : Lua%s(L) {\n", c.Name, c.Name, c.Base)
+	} else {
+		fmt.Fprintf(w, "Lua%s::Lua%s(lua_State *L) {\n", c.Name, c.Name)
+	}
+
 	fmt.Fprintf(w, "\trealObject = static_cast<%s*>(lua_touserdata(L, 1));\n", c.Name)
 	fmt.Fprintf(w, "}\n\n")
 
@@ -117,329 +127,390 @@ func emitLuaSource(w io.Writer, m *sema.Model) {
 	fmt.Fprintf(w, "}\n\n")
 
 	for _, meth := range methods {
-		emitLuaMethodBody(w, c, meth)
+		e := &luaEmitter{w: w, model: m, primary: meth}
+		e.emitMethod()
 	}
 }
 
-// luaIncludesMethod reports whether a Method should be wrapped in the
-// Luna bridge. The JAR includes every PUBLIC method declared directly
-// on the IDL class; inherited methods, constructors, and non-public
-// methods are excluded.
-func luaIncludesMethod(meth sema.Method) bool {
-	return meth.Visibility == parser.Public || meth.Visibility == parser.VisDefault
+// luaEmitter writes one wrapper body. It mirrors the Java CPPMachine's
+// indentation counter and its stack of "has an `if` already been opened
+// in this block" flags, which is what turns a sequence of type checks
+// into an `if … else if …` chain.
+type luaEmitter struct {
+	w       io.Writer
+	model   *sema.Model
+	primary sema.Method // first-declared overload; names the wrapper and the error messages
+	indent  int
+	ifOpen  []bool
 }
 
-// dedupMethodsByName returns the subset of `methods` with a unique
-// method name (first occurrence wins). The Luna bridge keys methods
-// by name in the Register[] array, so overloaded IDL methods (same
-// name, different signature) collapse to a single Lua entry. The JAR
-// emits a single dispatching body that branches on `lua_is<T>` — for
-// now we emit only the first overload, which compiles but loses the
-// other overloads at runtime. Full dispatch is a follow-up.
-func dedupMethodsByName(methods []sema.Method) []sema.Method {
-	seen := map[string]bool{}
-	out := make([]sema.Method, 0, len(methods))
+// writeln writes s at the current indentation. An embedded newline is
+// followed by the indentation as well, which is where the tab-only
+// line after `int parameterCount …` comes from.
+func (e *luaEmitter) writeln(s string) {
+	ind := strings.Repeat("\t", e.indent)
+	fmt.Fprintf(e.w, "%s%s\n", ind, strings.ReplaceAll(s, "\n", "\n"+ind))
+}
 
-	for _, m := range methods {
-		if seen[m.Name] {
+func (e *luaEmitter) nextline() { fmt.Fprintln(e.w) }
+
+func (e *luaEmitter) openIfBlock() { e.ifOpen = append(e.ifOpen, false) }
+
+func (e *luaEmitter) closeIfBlock() {
+	if len(e.ifOpen) > 0 {
+		e.ifOpen = e.ifOpen[:len(e.ifOpen)-1]
+	}
+}
+
+func (e *luaEmitter) openIf(expr string) {
+	e.writeln("if (" + expr + ") {")
+	e.indent++
+}
+
+// addIf opens `if (expr) {` the first time it is called in the current
+// block and `} else if (expr) {` after that.
+func (e *luaEmitter) addIf(expr string) {
+	if len(e.ifOpen) == 0 {
+		e.ifOpen = append(e.ifOpen, false)
+	}
+
+	top := len(e.ifOpen) - 1
+
+	if !e.ifOpen[top] {
+		e.openIf(expr)
+	} else {
+		e.indent--
+		e.writeln("} else if (" + expr + ") {")
+		e.indent++
+	}
+
+	e.ifOpen[top] = true
+}
+
+func (e *luaEmitter) addElse() {
+	e.indent--
+	e.writeln("} else {")
+	e.indent++
+}
+
+func (e *luaEmitter) closeIf() {
+	e.indent--
+	e.writeln("}")
+}
+
+// emitMethod writes the wrapper for one method name. All overloads of
+// that name share the wrapper; the dispatch tree picks one by looking
+// at the Lua types on the stack, last argument first.
+func (e *luaEmitter) emitMethod() {
+	c := e.model.Class
+
+	fmt.Fprintf(e.w, "int Lua%s::%s(lua_State *L) {\n", c.Name, e.primary.Name)
+	e.indent = 1
+	e.writeln("int parameterCount = lua_gettop(L) - 1;\n")
+
+	var overloads []sema.Method
+
+	for _, meth := range c.Methods {
+		if meth.Name == e.primary.Name {
+			overloads = append(overloads, meth)
+		}
+	}
+
+	group := e.methodGroup(overloads, 0)
+	parsed := 0
+
+	for _, key := range group.keys() {
+		parsed += len(group.byKey[key])
+	}
+
+	e.resolve(group, 0, parsed)
+
+	e.writeln("return 0;")
+	fmt.Fprintf(e.w, "}\n\n")
+}
+
+// resolve emits one level of the dispatch tree: a type check on the
+// argument `depth` positions from the top of the stack for each distinct
+// Lua type among the candidate overloads, recursing one argument deeper
+// inside each branch. A branch that cannot be narrowed further calls its
+// overload. Returns how many overloads were dispatched through a type
+// check at this level.
+func (e *luaEmitter) resolve(group *luaMethodGroup, depth int, parsed int) int {
+	e.openIfBlock()
+
+	processed := 0
+
+	for _, key := range group.keys() {
+		methods := group.byKey[key]
+
+		if key == "void" {
+			// A no-argument overload has nothing to check; it is called
+			// inline, inside whatever branch is currently open.
+			e.implement(methods[0], parsed == 1)
 			continue
 		}
 
-		seen[m.Name] = true
-		out = append(out, m)
+		processed += len(methods)
+
+		check := key
+
+		if check == "integer" {
+			check = "number"
+		}
+
+		e.addIf(fmt.Sprintf("lua_is%s(L, -%d)", check, depth+1))
+
+		sub := e.methodGroup(methods, depth+1)
+
+		if e.resolve(sub, depth+1, parsed) == 0 {
+			e.implement(methods[0], parsed == 1)
+		}
 	}
 
-	return out
+	if processed > 0 {
+		e.addElse()
+		e.writeln(fmt.Sprintf("throw LuaCallbackException(L, \"invalid argument at %d for lua method '%s'\");", depth, e.luaSignature(e.primary)))
+		e.closeIf()
+	}
+
+	e.closeIfBlock()
+
+	return processed
 }
 
-// emitLuaMethodBody writes the wrapper for one public IDL method.
-// The body type-checks each Lua argument (innermost first, negative
-// stack indexing), checks arity, marshals each argument to its C++
-// type, calls realObject->method(args), pushes the return (or returns
-// 0 for void), and falls through to LuaCallbackException throws on
-// any check failure.
-//
-// Locker note: the JAR sometimes emits `Locker _guard(realObject);`
-// before the call site (e.g. CellObject.setCellNumber), but the rule
-// is empirically inconsistent — QuestVectorMap.setKey is the same
-// shape but gets no Locker. Direct-ManagedObject children seem to
-// skip it; deeper inheritance chains include it. Rather than mirror
-// this fragile heuristic, idlc-go never emits the Locker wrap; the
-// impl method's own internal locking handles thread safety. Side
-// effect: byte-equality with the JAR diverges on a subset of @lua
-// classes that extend two-or-more levels deep (CellObject, ResourceSpawn,
-// FsBuffItem, etc.). Runtime correctness is unaffected.
-//
-// Generic-param stub rule: if any parameter has a generic type (e.g.
-// `Vector<string>`), the JAR emits an empty stub body (just prelude
-// + `return 0`). The Lua bridge can't marshal arbitrary generics, so
-// these methods are unreachable from Lua at runtime by design — we
-// reproduce the stub to match.
-func emitLuaMethodBody(w io.Writer, c sema.Class, meth sema.Method) {
-	fmt.Fprintf(w, "int Lua%s::%s(lua_State *L) {\n", c.Name, meth.Name)
-	fmt.Fprintf(w, "\tint parameterCount = lua_gettop(L) - 1;\n")
-	fmt.Fprintf(w, "\t\n")
-
-	if hasGenericParam(meth.Params) {
-		fmt.Fprintf(w, "\treturn 0;\n")
-		fmt.Fprintf(w, "}\n\n")
-
-		return
-	}
-
-	luaTypes := make([]string, len(meth.Params))
+// implement emits the arity check, argument marshalling and call for
+// one overload. The "invalid argument count" throw is only attached
+// when the method name has a single candidate; with several, a count
+// mismatch falls through to the wrapper's trailing `return 0`.
+func (e *luaEmitter) implement(meth sema.Method, throwOnCount bool) {
+	e.openIfBlock()
+	e.openIf(fmt.Sprintf("parameterCount == %d", len(meth.Params)))
 
 	for i, p := range meth.Params {
-		luaTypes[i] = luaTypeName(p.IDLType)
+		stack := len(meth.Params) - i
+		ptype := luaParamType(p, e.model.Registry)
+
+		if luaIsReferenced(p.IDLType, p.Dereferenced) {
+			e.writeln(fmt.Sprintf("%s %s = static_cast<%s>(lua_touserdata(L, -%d));", ptype, p.Name, ptype, stack))
+		} else {
+			e.writeln(fmt.Sprintf("%s %s = lua_to%s(L, -%d);", ptype, p.Name, luaTypeName(p.IDLType, p.Dereferenced), stack))
+		}
 	}
 
-	sig := fmt.Sprintf("'%s:%s(%s)'", c.Name, meth.Name, strings.Join(luaTypes, ", "))
-
-	if len(meth.Params) == 0 {
-		emitLuaNoArgsBody(w, c, meth, sig)
-		fmt.Fprintf(w, "}\n\n")
-
-		return
+	if len(meth.Params) > 0 {
+		e.nextline()
 	}
 
-	emitLuaParamsBody(w, c, meth, sig)
-	fmt.Fprintf(w, "}\n\n")
+	e.call(meth)
+
+	if throwOnCount {
+		e.addElse()
+		e.writeln(fmt.Sprintf("throw LuaCallbackException(L, \"invalid argument count \" + String::valueOf(parameterCount) + \" for lua method '%s'\");", e.luaSignature(meth)))
+	}
+
+	e.closeIf()
+	e.closeIfBlock()
 }
 
-// emitLuaNoArgsBody handles the simple case: arity check then call.
-func emitLuaNoArgsBody(w io.Writer, c sema.Class, meth sema.Method, sig string) {
-	indent := "\t"
-	fmt.Fprintf(w, "%sif (parameterCount == 0) {\n", indent)
-	emitLuaCall(w, indent+"\t", meth, false)
-	fmt.Fprintf(w, "%s} else {\n", indent)
-	fmt.Fprintf(w, "%s\tthrow LuaCallbackException(L, \"invalid argument count \" + String::valueOf(parameterCount) + \" for lua method %s\");\n", indent, sig)
-	fmt.Fprintf(w, "%s}\n", indent)
-	fmt.Fprintf(w, "%sreturn 0;\n", indent)
-}
-
-// emitLuaParamsBody handles the nested `if (lua_is<T>(L, -idx))` ladder
-// + arity check + marshalling + call + return push.
-//
-// Type-check ladder is innermost-first: outer check is the LAST param
-// (stack index -1), innermost is the FIRST param (stack index -arity).
-// The "argument at N" index in the throw counts from the END (so for
-// 3 params, last param's check failure throws "argument at 0", first
-// param's failure throws "argument at 2").
-func emitLuaParamsBody(w io.Writer, c sema.Class, meth sema.Method, sig string) {
-	arity := len(meth.Params)
-	indent := "\t"
-
-	// Outer-to-inner iteration: outer is last param, inner is first.
-	for i := 0; i < arity; i++ {
-		// Outermost check (i=0) is for params[arity-1]; innermost is
-		// for params[0].
-		paramIdx := arity - 1 - i
-		p := meth.Params[paramIdx]
-		stackIdx := -(arity - paramIdx) // -arity .. -1, paired with paramIdx 0 .. arity-1
-		_ = stackIdx
-		fmt.Fprintf(w, "%sif (%s(L, %d)) {\n", indent, luaCheckFunc(p.IDLType), -(arity - paramIdx))
-
-		indent += "\t"
+// call emits the `realObject->method(args)` line and the return push.
+func (e *luaEmitter) call(meth sema.Method) {
+	// `@preLocked` means the callee asserts that the caller already
+	// holds the object's lock. A Lua script cannot take that lock, so
+	// the wrapper takes it on the script's behalf.
+	if meth.IsPreLocked {
+		e.writeln("Locker _guard(realObject);")
+		e.nextline()
 	}
 
-	fmt.Fprintf(w, "%sif (parameterCount == %d) {\n", indent, arity)
-
-	bodyIndent := indent + "\t"
-
-	// Marshal in declaration order (params[0] first).
-	for i, p := range meth.Params {
-		stackIdx := -(arity - i)
-		fmt.Fprintf(w, "%s%s\n", bodyIndent, luaMarshalParam(p, stackIdx))
-	}
-
-	fmt.Fprintln(w)
-
-	emitLuaCall(w, bodyIndent, meth, true)
-
-	fmt.Fprintf(w, "%s} else {\n", indent)
-	fmt.Fprintf(w, "%s\tthrow LuaCallbackException(L, \"invalid argument count \" + String::valueOf(parameterCount) + \" for lua method %s\");\n", indent, sig)
-	fmt.Fprintf(w, "%s}\n", indent)
-
-	// Close the type-check ladder, emitting a "argument at N" throw
-	// for each. N counts from the END (last param = 0).
-	for i := arity - 1; i >= 0; i-- {
-		indent = indent[:len(indent)-1]
-		fmt.Fprintf(w, "%s} else {\n", indent)
-		fmt.Fprintf(w, "%s\tthrow LuaCallbackException(L, \"invalid argument at %d for lua method %s\");\n", indent, i, sig)
-		fmt.Fprintf(w, "%s}\n", indent)
-	}
-
-	fmt.Fprintf(w, "\treturn 0;\n")
-}
-
-// emitLuaCall writes the `realObject->method(args)` call line plus
-// the return-value push. `hasArgs` indicates whether the caller has
-// already declared the marshalled args as locals.
-func emitLuaCall(w io.Writer, indent string, meth sema.Method, hasArgs bool) {
 	args := make([]string, len(meth.Params))
 
 	for i, p := range meth.Params {
 		args[i] = p.Name
 	}
 
-	argList := strings.Join(args, ", ")
+	call := "realObject->" + meth.Name + "(" + strings.Join(args, ", ") + ")"
+
+	// A weak-reference return has to be upgraded before it can be held
+	// in a plain local.
+	if meth.IsWeakReference || meth.Return.Name == "ManagedReference" || meth.Return.Name == "ManagedWeakReference" {
+		call += ".get()"
+	}
 
 	if meth.IsVoid() {
-		fmt.Fprintf(w, "%srealObject->%s(%s);\n\n", indent, meth.Name, argList)
-		fmt.Fprintf(w, "%sreturn 0;\n", indent)
+		e.writeln(call + ";")
+		e.nextline()
+		e.writeln("return 0;")
 
 		return
 	}
 
-	cType := cppTypeForLuaLocal(meth.Return)
+	e.writeln(luaReturnType(meth, e.model.Registry) + " result = " + call + ";")
+	e.nextline()
 
-	switch luaReturnKind(meth.Return) {
-	case luaReturnPrimitive:
-		fmt.Fprintf(w, "%s%s result = realObject->%s(%s);\n\n", indent, cType, meth.Name, argList)
-		fmt.Fprintf(w, "%s%s\n", indent, luaPushPrimitive(meth.Return))
-		fmt.Fprintf(w, "%sreturn 1;\n", indent)
-	case luaReturnString:
-		fmt.Fprintf(w, "%s%s result = realObject->%s(%s);\n\n", indent, cType, meth.Name, argList)
-		fmt.Fprintf(w, "%slua_pushstring(L, result.toCharArray());\n", indent)
-		fmt.Fprintf(w, "%sreturn 1;\n", indent)
-	case luaReturnClass:
-		fmt.Fprintf(w, "%s%s result = realObject->%s(%s);\n\n", indent, cType, meth.Name, argList)
-		fmt.Fprintf(w, "%sif (result != NULL)\n", indent)
-		fmt.Fprintf(w, "%s\tlua_pushlightuserdata(L, result);\n", indent)
-		fmt.Fprintf(w, "%selse\n", indent)
-		fmt.Fprintf(w, "%s\tlua_pushnil(L);\n", indent)
-		fmt.Fprintf(w, "%sreturn 1;\n", indent)
+	switch {
+	case luaIsReferenced(meth.Return, meth.IsDereferenced):
+		e.writeln("if (result != NULL)")
+		e.writeln("\tlua_pushlightuserdata(L, result);")
+		e.writeln("else")
+		e.writeln("\tlua_pushnil(L);")
+	case meth.Return.Name == "string" || meth.Return.Name == "unicode":
+		e.writeln("lua_pushstring(L, result.toCharArray());")
+	default:
+		e.writeln("lua_push" + luaTypeName(meth.Return, meth.IsDereferenced) + "(L, result);")
 	}
 
-	_ = hasArgs
+	e.writeln("return 1;")
 }
 
-type luaReturnCategory int
+// luaSignature renders `Class:method(type, type)` for error messages.
+// The method name is always the wrapper's; the parameter list is the
+// given overload's.
+func (e *luaEmitter) luaSignature(meth sema.Method) string {
+	types := make([]string, len(meth.Params))
 
-const (
-	luaReturnVoid luaReturnCategory = iota
-	luaReturnPrimitive
-	luaReturnString
-	luaReturnClass
-)
-
-func luaReturnKind(t parser.Type) luaReturnCategory {
-	switch t.Name {
-	case "void":
-		return luaReturnVoid
-	case "string", "unicode":
-		return luaReturnString
-	case "int", "unsigned int", "long", "unsigned long",
-		"short", "unsigned short", "byte", "unsigned byte",
-		"float", "double", "boolean":
-		return luaReturnPrimitive
-	default:
-		return luaReturnClass
+	for i, p := range meth.Params {
+		types[i] = luaTypeName(p.IDLType, p.Dereferenced)
 	}
+
+	return e.model.Class.Name + ":" + e.primary.Name + "(" + strings.Join(types, ", ") + ")"
 }
 
-// luaCheckFunc returns the Lua C-API type-check function name for an
-// IDL parameter type.
-func luaCheckFunc(t parser.Type) string {
-	switch t.Name {
-	case "string", "unicode":
-		return "lua_isstring"
-	case "boolean":
-		return "lua_isboolean"
-	case "int", "unsigned int", "long", "unsigned long",
-		"short", "unsigned short", "byte", "unsigned byte",
-		"float", "double":
-		return "lua_isnumber"
-	default:
-		return "lua_isuserdata"
+// luaMethodGroup buckets candidate overloads by the Lua type of one
+// argument position.
+type luaMethodGroup struct {
+	byKey map[string][]sema.Method
+	order []string // insertion order of keys
+}
+
+// luaKeyBucket is where each possible key lands in the Java compiler's
+// 16-bucket HashMap<String, …>. The dispatch branches are emitted in
+// that iteration order, and the order is observable: `lua_isstring` is
+// true for numbers and `integer`/`number` both test `lua_isnumber`, so
+// whichever branch comes first wins. Scripts have only ever run against
+// this order, so it is preserved rather than "fixed".
+var luaKeyBucket = map[string]int{
+	"userdata": 1,
+	"number":   1,
+	"void":     3,
+	"boolean":  3,
+	"string":   4,
+	"integer":  11,
+}
+
+// keys returns the group's keys in HashMap iteration order: by bucket,
+// then by insertion within a bucket.
+func (g *luaMethodGroup) keys() []string {
+	out := append([]string(nil), g.order...)
+
+	sort.SliceStable(out, func(i, j int) bool {
+		return luaKeyBucket[out[i]] < luaKeyBucket[out[j]]
+	})
+
+	return out
+}
+
+func (g *luaMethodGroup) put(key string, meth sema.Method) {
+	if _, ok := g.byKey[key]; !ok {
+		g.order = append(g.order, key)
 	}
+
+	g.byKey[key] = append(g.byKey[key], meth)
 }
 
-// luaTypeName returns the Lua type label for the error-message
-// signature ("string", "integer", "boolean", "userdata", "number"
-// for float).
-func luaTypeName(t parser.Type) string {
+// methodGroup keys each overload by the Lua type of the argument
+// `depth` positions from the end of its parameter list. Overloads that
+// have run out of parameters drop out. An overload with a parameter the
+// bridge cannot marshal — a generic type, or a class passed by value —
+// is skipped altogether, which leaves its wrapper body empty.
+func (e *luaEmitter) methodGroup(methods []sema.Method, depth int) *luaMethodGroup {
+	g := &luaMethodGroup{byKey: map[string][]sema.Method{}}
+
+	for _, meth := range methods {
+		if luaHasUnmarshallableParam(meth.Params) {
+			continue
+		}
+
+		if depth == 0 && len(meth.Params) == 0 {
+			g.put("void", meth)
+			continue
+		}
+
+		idx := len(meth.Params) - depth - 1
+
+		if idx >= 0 {
+			p := meth.Params[idx]
+			g.put(luaTypeName(p.IDLType, p.Dereferenced), meth)
+		}
+	}
+
+	return g
+}
+
+// luaIsClass reports whether an IDL type is a class type (as opposed
+// to a primitive, string or void).
+func luaIsClass(t parser.Type) bool {
 	switch t.Name {
-	case "string", "unicode":
-		return "string"
-	case "boolean":
-		return "boolean"
-	case "int", "unsigned int", "long", "unsigned long",
-		"short", "unsigned short", "byte", "unsigned byte":
-		return "integer"
-	case "float", "double":
-		return "number"
-	default:
+	case "void", "string", "unicode":
+		return false
+	}
+
+	return !sema.IsPrimitive(t.Name)
+}
+
+// luaIsReferenced reports whether a value of this type is held by
+// pointer: a class type that is not `@dereferenced`. These cross the
+// bridge as light userdata.
+func luaIsReferenced(t parser.Type, dereferenced bool) bool {
+	return luaIsClass(t) && !dereferenced
+}
+
+// luaTypeName returns the Lua-side type name for a parameter or return
+// value. It names the `lua_is…`/`lua_to…`/`lua_push…` function family
+// and appears in error-message signatures. Anything that is not a
+// pointer, a 32/64-bit integer, a boolean, a float or a string falls
+// back to `integer` (short, byte, by-value classes).
+func luaTypeName(t parser.Type, dereferenced bool) string {
+	if luaIsReferenced(t, dereferenced) {
 		return "userdata"
 	}
-}
 
-// cppTypeForLuaLocal returns the C++ local-variable type for a
-// param/return in a Lua marshalling block. Strings render as `String`
-// (engine3 type), classes as `T*`, primitives as their plain C++ name.
-func cppTypeForLuaLocal(t parser.Type) string {
-	switch t.Name {
-	case "void":
-		return "void"
-	case "string", "unicode":
-		return "String"
-	}
-
-	if sema.IsPrimitive(t.Name) {
-		return sema.CppRender(t)
-	}
-
-	return t.Name + "*"
-}
-
-// luaMarshalParam returns a single marshalling line for one parameter:
-// `[const ]<type> <name> = lua_to<X>(L, <idx>);`
-// (or `T* x = static_cast<T*>(lua_touserdata(L, idx));` for class types).
-func luaMarshalParam(p sema.Param, stackIdx int) string {
-	t := p.IDLType
-
-	if !sema.IsPrimitive(t.Name) && t.Name != "string" && t.Name != "unicode" {
-		return fmt.Sprintf("%s* %s = static_cast<%s*>(lua_touserdata(L, %d));", t.Name, p.Name, t.Name, stackIdx)
-	}
-
-	cppType := cppTypeForLuaLocal(t)
-	prefix := ""
-
-	if p.Final {
-		prefix = "const "
-	}
-
-	switch t.Name {
-	case "string", "unicode":
-		return fmt.Sprintf("%s%s %s = lua_tostring(L, %d);", prefix, cppType, p.Name, stackIdx)
-	case "boolean":
-		return fmt.Sprintf("%sbool %s = lua_toboolean(L, %d);", prefix, p.Name, stackIdx)
-	case "float", "double":
-		return fmt.Sprintf("%s%s %s = lua_tonumber(L, %d);", prefix, cppType, p.Name, stackIdx)
-	default:
-		return fmt.Sprintf("%s%s %s = lua_tointeger(L, %d);", prefix, cppType, p.Name, stackIdx)
-	}
-}
-
-// luaPushPrimitive returns the lua_push call line for a primitive
-// return type. Strings + classes are handled in emitLuaCall directly.
-func luaPushPrimitive(t parser.Type) string {
 	switch t.Name {
 	case "boolean":
-		return "lua_pushboolean(L, result);"
+		return "boolean"
 	case "float", "double":
-		return "lua_pushnumber(L, result);"
-	default:
-		return "lua_pushinteger(L, result);"
+		return "number"
+	case "string", "unicode":
+		return "string"
 	}
+
+	return "integer"
 }
 
-// hasGenericParam reports whether any parameter has a generic type
-// (e.g. Vector<string>). The Lua bridge can't marshal arbitrary
-// generics; the JAR emits an empty stub body for such methods.
-func hasGenericParam(params []sema.Param) bool {
+// luaParamType returns the C++ type of the local a parameter is
+// marshalled into: the parameter's declared type with any reference
+// stripped (`const String&` → `const String`).
+func luaParamType(p sema.Param, reg *sema.Registry) string {
+	decl := strings.TrimSuffix(paramDecl(p, reg), " "+p.Name)
+
+	return strings.ReplaceAll(decl, "&", "")
+}
+
+// luaReturnType returns the C++ type of the `result` local: the
+// method's bare return type, without any Reference<> wrapper.
+func luaReturnType(meth sema.Method, reg *sema.Registry) string {
+	if meth.IsDereferenced {
+		return maybeConst(meth.IsFinal, sema.CppRenderMethodType(meth.Return, reg))
+	}
+
+	return maybeConst(meth.IsFinal, returnDecl(meth.Return, reg))
+}
+
+// luaHasUnmarshallableParam reports whether any parameter has a type
+// the Lua bridge cannot marshal: a generic (e.g. `Vector<string>`) or a
+// class passed by value.
+func luaHasUnmarshallableParam(params []sema.Param) bool {
 	for _, p := range params {
-		if p.IDLType.Generics != "" {
+		if p.IDLType.Generics != "" || (luaIsClass(p.IDLType) && p.Dereferenced) {
 			return true
 		}
 	}

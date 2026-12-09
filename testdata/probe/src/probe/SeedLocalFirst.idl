@@ -1,0 +1,17 @@
+package probe;
+
+import engine.core.ManagedObject;
+
+// Probe coverage for the unseeded RPC enum. The first declared method
+// is `@local`, so it is not distributed and the enum gets no explicit
+// start value even though later methods are distributed.
+class SeedLocalFirst extends ManagedObject {
+	protected int value;
+
+	@local
+	public native void localFirst();
+
+	public native int getValue();
+
+	public native void setValue(int v);
+}

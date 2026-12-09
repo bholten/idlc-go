@@ -35,6 +35,15 @@ type Registry struct {
 	// ancestor declare finalize()?" — drives the POD dtor's
 	// `finalize();` line).
 	classMeta map[string]ClassMeta
+
+	// parseErrors records IDL files LoadFromDir could not parse, keyed
+	// by the path it read them from.
+	parseErrors map[string]error
+
+	// shortNames caches KnownShortNames; shortNamesSize records the
+	// sizes of the maps it was derived from.
+	shortNames     map[string]bool
+	shortNamesSize [2]int
 }
 
 // ClassMeta is per-class IDL metadata the registry tracks for chain
@@ -51,6 +60,13 @@ type ClassMeta struct {
 	// then parent, then grandparent. Only @mock-annotated methods
 	// contribute; abstractness/visibility/native-ness are irrelevant.
 	MockMethods []Method
+
+	// IsLua records a class-level `@lua` annotation; LuaMethods are the
+	// names of the methods its `Lua<Class>` wrapper exposes, in source
+	// order. A `@lua` subclass registers its `@lua` ancestors' methods
+	// in its own wrapper, so the emitter needs them for the whole chain.
+	IsLua      bool
+	LuaMethods []string
 }
 
 // ClassMetaField records the parts of a field declaration the body
@@ -284,7 +300,7 @@ func (r *Registry) IsNonManagedParent(name string) bool {
 // records `package.Class` in the registry. For each class it also
 // records `ClassMeta` (parent name, declares-finalize) keyed by
 // unqualified class name — used by inheritance-chain walks. Files
-// that fail to parse are silently skipped (best-effort).
+// that fail to parse are skipped, and remembered for ParseError.
 func (r *Registry) LoadFromDir(dir string) error {
 	if r.classMeta == nil {
 		r.classMeta = map[string]ClassMeta{}
@@ -311,14 +327,41 @@ func (r *Registry) LoadFromDir(dir string) error {
 
 		f, err := parser.New(lexer.New(path, src)).ParseFile()
 
-		if err != nil || f == nil || f.Class == nil {
+		if err != nil {
+			// Remember the failure: the file is skipped here, but a
+			// compile that imports it must not silently proceed as if
+			// the class were fine.
+			if r.parseErrors == nil {
+				r.parseErrors = map[string]error{}
+			}
+
+			r.parseErrors[path] = err
+
+			return nil
+		}
+
+		if f == nil || f.Class == nil {
 			return nil
 		}
 
 		qname := f.Package + "." + f.Class.Name
 		r.idlClasses[qname] = true
 
-		meta := ClassMeta{Parent: f.Class.Base}
+		meta := ClassMeta{Parent: f.Class.Base, IsLua: hasAnnotation(f.Class.Annotations, "lua")}
+
+		if meta.IsLua {
+			var methods []Method
+
+			for _, mem := range f.Class.Members {
+				if v, ok := mem.(*parser.Method); ok {
+					methods = append(methods, lowerMethod(v))
+				}
+			}
+
+			for _, lm := range LuaWrapperMethods(methods) {
+				meta.LuaMethods = append(meta.LuaMethods, lm.Name)
+			}
+		}
 
 		for _, mem := range f.Class.Members {
 			switch v := mem.(type) {
@@ -549,44 +592,39 @@ func (r *Registry) LoadExternalHeadersFromDir(dir string) error {
 	})
 }
 
-// AllKnownShortNames returns the set of unqualified class names
-// the registry knows about — IDL classes plus external `-cp` headers.
-// Used by the body rewriter to identify `Class.X → Class::X` static-
-// call candidates beyond the IDL author's explicit `import` /
-// `include` directives. (Engine3's `Logger`, `System`, etc. typically
-// aren't explicitly imported but the body still references them.)
-func (r *Registry) AllKnownShortNames() []string {
+// KnownShortNames returns the set of unqualified class names the
+// registry knows about — IDL classes plus external `-cp` headers. Used
+// by the body rewriter to identify `Class.X → Class::X` static-call
+// candidates beyond the IDL author's explicit `import` / `include`
+// directives. (Engine3's `Logger`, `System`, etc. typically aren't
+// explicitly imported but the body still references them.)
+//
+// The set is built once and reused until the registry grows; callers
+// must treat it as read-only.
+func (r *Registry) KnownShortNames() map[string]bool {
 	if r == nil {
 		return nil
 	}
 
-	seen := map[string]bool{}
+	// Entries are only ever added, so the two map sizes identify the
+	// contents the cached set was built from.
+	size := [2]int{len(r.idlClasses), len(r.externalHeaders)}
 
-	collect := func(q string) {
-		i := strings.LastIndex(q, ".")
+	if r.shortNames != nil && r.shortNamesSize == size {
+		return r.shortNames
+	}
 
-		if i >= 0 {
-			seen[q[i+1:]] = true
-		} else {
-			seen[q] = true
+	seen := make(map[string]bool, size[0]+size[1])
+
+	for _, classes := range []map[string]bool{r.idlClasses, r.externalHeaders} {
+		for q := range classes {
+			seen[q[strings.LastIndex(q, ".")+1:]] = true
 		}
 	}
 
-	for q := range r.idlClasses {
-		collect(q)
-	}
+	r.shortNames, r.shortNamesSize = seen, size
 
-	for q := range r.externalHeaders {
-		collect(q)
-	}
-
-	out := make([]string, 0, len(seen))
-
-	for n := range seen {
-		out = append(out, n)
-	}
-
-	return out
+	return seen
 }
 
 // LoadHeadersFromDir scans dir recursively for plain `.h` files and
@@ -636,4 +674,90 @@ func (r *Registry) LoadHeadersFromDir(dir string) error {
 
 		return nil
 	})
+}
+
+// LuaWrapperMethods returns the methods that get an entry in a `@lua`
+// class's `Lua<Class>` wrapper, in source order. A method is wrapped
+// when it is explicitly public, is not `@nonLua`, is not `finalize`,
+// and is the first-declared method of its name (overloads share one
+// wrapper). Mirrors LuaWrapperMachine.isLuaWrapper.
+func LuaWrapperMethods(methods []Method) []Method {
+	seen := map[string]bool{}
+
+	var out []Method
+
+	for _, m := range methods {
+		primary := !seen[m.Name]
+		seen[m.Name] = true
+
+		if !primary || m.IsNonLua || m.Name == "finalize" || !m.IsPublic() {
+			continue
+		}
+
+		out = append(out, m)
+	}
+
+	return out
+}
+
+// IsLuaClass reports whether the named class (unqualified) is a known
+// IDL class carrying `@lua`.
+func (r *Registry) IsLuaClass(name string) bool {
+	if r == nil || name == "" {
+		return false
+	}
+
+	return r.classMeta[name].IsLua
+}
+
+// LuaAncestor is one `@lua` class in an inheritance chain together with
+// the method names its wrapper exposes.
+type LuaAncestor struct {
+	Name    string
+	Methods []string
+}
+
+// LuaAncestors returns the `@lua` ancestors of className, root-most
+// first, excluding className itself. Ancestors without `@lua` are
+// skipped but do not end the walk.
+func (r *Registry) LuaAncestors(className string) []LuaAncestor {
+	if r == nil {
+		return nil
+	}
+
+	var chain []LuaAncestor
+
+	visited := map[string]bool{className: true}
+
+	for cur := r.classMeta[className].Parent; cur != "" && !visited[cur]; {
+		visited[cur] = true
+		meta, ok := r.classMeta[cur]
+
+		if !ok {
+			break
+		}
+
+		if meta.IsLua {
+			chain = append(chain, LuaAncestor{Name: cur, Methods: meta.LuaMethods})
+		}
+
+		cur = meta.Parent
+	}
+
+	for i, j := 0, len(chain)-1; i < j; i, j = i+1, j-1 {
+		chain[i], chain[j] = chain[j], chain[i]
+	}
+
+	return chain
+}
+
+// ParseError returns the error LoadFromDir hit when parsing the IDL
+// file at path (as LoadFromDir saw it: the scanned dir joined with the
+// file's relative path), or nil if it parsed.
+func (r *Registry) ParseError(path string) error {
+	if r == nil {
+		return nil
+	}
+
+	return r.parseErrors[path]
 }

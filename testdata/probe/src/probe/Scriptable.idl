@@ -12,13 +12,14 @@ import engine.core.ManagedObject;
 // Methods exercised:
 //   isReady() — boolean return, no params (no Locker)
 //   getCount() — int return, no params (no Locker)
-//   setCount(int n) — void return, primitive param (Locker emitted)
+//   setCount(int n) — void return, primitive param (no Locker)
 //   setName(final string s) — void + final string (`const String`,
-//                              Locker emitted)
-//   addObject(ManagedObject obj) — void + class param (no Locker:
-//                                   class param breaks the all-primitive
-//                                   rule)
+//                              no Locker)
+//   addObject(ManagedObject obj) — void + class param (no Locker)
 //   getOwner() — class return (NULL-checked lua_pushlightuserdata)
+//
+// No method here is preLocked, so no wrapper takes a Locker. The
+// lock-guard rule is covered by the LuaBase probe.
 @lua
 class Scriptable extends ManagedObject {
 	protected int count;

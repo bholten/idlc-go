@@ -1,0 +1,22 @@
+package probe;
+
+import engine.core.ManagedObject;
+
+// Probe coverage for field default values. A non-static `int` or
+// `short` field declared with a default keeps it as an in-class
+// initializer in the implementation class.
+class FieldDefaults extends ManagedObject {
+	protected transient int counter = 0;
+
+	protected int persisted = 7;
+
+	protected transient short small = 3;
+
+	protected int plain;
+
+	public FieldDefaults() {
+		plain = 1;
+	}
+
+	public native int getCounter();
+}

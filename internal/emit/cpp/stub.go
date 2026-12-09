@@ -19,11 +19,12 @@ func stubMethodName(m sema.Method) string {
 }
 
 // methodVisibleOnStub reports whether a method belongs in the stub
-// class's public surface. Protected/private methods stay impl-only.
-// VisDefault is treated as public (the IDL grammar's package-default
-// methods we've seen all show up on the stub).
+// class's public surface. Only explicitly `public` methods do: a method
+// with no visibility keyword is private (ModifiersSym.java starts every
+// modifier set as private), so it stays impl-only alongside the
+// protected/private ones.
 func methodVisibleOnStub(m sema.Method) bool {
-	return m.Visibility == "" || m.Visibility == "public"
+	return m.IsPublic()
 }
 
 // emitStubHeader writes the public-facing stub class declaration.
@@ -285,7 +286,14 @@ func emitStubMethod(w io.Writer, model *sema.Model, m sema.Method) {
 	fmt.Fprintf(w, "\tif (unlikely(_implementation == NULL)) {\n")
 	fmt.Fprintf(w, "\t\tif (!deployed)\n")
 	fmt.Fprintf(w, "\t\t\tthrow ObjectNotDeployedException(this);\n\n")
-	fmt.Fprintf(w, "\t\tDistributedMethod method(this, %s);\n", m.RPCName)
+	// `@async` marks the remote invocation as fire-and-forget: the
+	// DistributedMethod is built with the async flag, and a void call
+	// executes with it too (StubMachine.java).
+	if m.IsAsync {
+		fmt.Fprintf(w, "\t\tDistributedMethod method(this, %s, true);\n", m.RPCName)
+	} else {
+		fmt.Fprintf(w, "\t\tDistributedMethod method(this, %s);\n", m.RPCName)
+	}
 
 	for _, p := range m.Params {
 		mangle := sema.WireMangle(p.IDLType)
@@ -306,6 +314,8 @@ func emitStubMethod(w io.Writer, model *sema.Model, m sema.Method) {
 	fmt.Fprintf(w, "\n")
 
 	switch {
+	case m.IsVoid() && m.IsAsync:
+		fmt.Fprintf(w, "\t\tmethod.executeWithVoidReturn(true);\n")
 	case m.IsVoid():
 		fmt.Fprintf(w, "\t\tmethod.executeWithVoidReturn();\n")
 	case !sema.IsPrimitive(m.Return.Name):
@@ -354,31 +364,7 @@ func emitStubMethod(w io.Writer, model *sema.Model, m sema.Method) {
 
 	fmt.Fprintf(w, "\t} else {\n")
 
-	// JAR rule: the @preLocked `this`-lock assert is suppressed ONLY when the
-	// method carries its OWN @dirty annotation. @dirty means "I don't hold a
-	// lock, dirty read", so asserting this is locked would be self-contradictory.
-	// Crucially this is the method-level @dirty (IsDirtyOwn), NOT the effective
-	// IsDirty that also picks up a class-level `@dirty class` — in a @dirty
-	// class the JAR still emits the assert for @preLocked-only methods (e.g.
-	// ChatManager::createPersistentRoomByFullPath). @read/@reference/plain
-	// @preLocked all KEEP the assert. (Verified against the JAR: getWeapon
-	// @dirty→no assert; FrsRank::getRank @read→assert; createPersistentRoomByFullPath
-	// @preLocked in a @dirty class→assert.) Arg-preLocked asserts concern a
-	// *different* object (a parameter), independent of this's lock, so they
-	// are always emitted.
-	if m.IsPreLocked && !m.IsDirtyOwn {
-		fmt.Fprintf(w, "\t\tassert(this->isLockedByCurrentThread());\n")
-	}
-
-	if m.IsArg1PreLocked && len(m.Params) >= 1 {
-		fmt.Fprintf(w, "\t\tassert((%s == NULL) || %s->isLockedByCurrentThread());\n",
-			m.Params[0].Name, m.Params[0].Name)
-	}
-
-	if m.IsArg2PreLocked && len(m.Params) >= 2 {
-		fmt.Fprintf(w, "\t\tassert((%s == NULL) || %s->isLockedByCurrentThread());\n",
-			m.Params[1].Name, m.Params[1].Name)
-	}
+	emitPreLockAsserts(w, model, m)
 
 	if m.IsVoid() {
 		fmt.Fprintf(w, "\t\t_implementation->%s(%s);\n", m.Name, joinArgs(m.Params))
@@ -409,18 +395,36 @@ func emitStubMethodLocal(w io.Writer, model *sema.Model, m sema.Method) {
 	fmt.Fprintf(w, "\t\tthrow ObjectNotLocalException(this);\n\n")
 	fmt.Fprintf(w, "\t} else {\n")
 
-	// JAR rule: the @preLocked `this`-lock assert is suppressed ONLY when the
-	// method carries its OWN @dirty annotation. @dirty means "I don't hold a
-	// lock, dirty read", so asserting this is locked would be self-contradictory.
-	// Crucially this is the method-level @dirty (IsDirtyOwn), NOT the effective
-	// IsDirty that also picks up a class-level `@dirty class` — in a @dirty
-	// class the JAR still emits the assert for @preLocked-only methods (e.g.
-	// ChatManager::createPersistentRoomByFullPath). @read/@reference/plain
-	// @preLocked all KEEP the assert. (Verified against the JAR: getWeapon
-	// @dirty→no assert; FrsRank::getRank @read→assert; createPersistentRoomByFullPath
-	// @preLocked in a @dirty class→assert.) Arg-preLocked asserts concern a
-	// *different* object (a parameter), independent of this's lock, so they
-	// are always emitted.
+	emitPreLockAsserts(w, model, m)
+
+	if m.IsVoid() {
+		fmt.Fprintf(w, "\t\t_implementation->%s(%s);\n", m.Name, joinArgs(m.Params))
+	} else {
+		fmt.Fprintf(w, "\t\treturn _implementation->%s(%s);\n", m.Name, joinArgs(m.Params))
+	}
+
+	fmt.Fprintf(w, "\t}\n}\n\n")
+}
+
+// emitPreLockAsserts writes the lock assertions that precede the local
+// call in a stub method.
+//
+// The `@preLocked` this-lock assert is suppressed when the method
+// carries its OWN `@dirty` annotation: `@dirty` means "I read without
+// holding the lock", so asserting the lock would be self-contradictory.
+// This is the method-level annotation (IsDirtyOwn), not the effective
+// IsDirty that a class-level `@dirty` propagates — in a `@dirty` class
+// a `@preLocked`-only method still asserts.
+//
+// The `@argNpreLocked` asserts concern a different object (a
+// parameter), so `@dirty` does not affect them.
+//
+// `-noprelocks` drops all of them.
+func emitPreLockAsserts(w io.Writer, model *sema.Model, m sema.Method) {
+	if model.NoPreLockAsserts {
+		return
+	}
+
 	if m.IsPreLocked && !m.IsDirtyOwn {
 		fmt.Fprintf(w, "\t\tassert(this->isLockedByCurrentThread());\n")
 	}
@@ -434,12 +438,4 @@ func emitStubMethodLocal(w io.Writer, model *sema.Model, m sema.Method) {
 		fmt.Fprintf(w, "\t\tassert((%s == NULL) || %s->isLockedByCurrentThread());\n",
 			m.Params[1].Name, m.Params[1].Name)
 	}
-
-	if m.IsVoid() {
-		fmt.Fprintf(w, "\t\t_implementation->%s(%s);\n", m.Name, joinArgs(m.Params))
-	} else {
-		fmt.Fprintf(w, "\t\treturn _implementation->%s(%s);\n", m.Name, joinArgs(m.Params))
-	}
-
-	fmt.Fprintf(w, "\t}\n}\n\n")
 }
