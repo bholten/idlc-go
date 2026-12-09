@@ -1,0 +1,22 @@
+package probe;
+
+import engine.core.ManagedObject;
+import probe.LuaBase;
+
+// Probe coverage for `@lua` wrapper inheritance. The parent is `@lua`,
+// so `LuaLuaChild` derives from `LuaLuaBase`, chains its constructor,
+// and its Register table starts with one cast row per wrapped parent
+// method — before the `_setObject`/`_getObject` rows.
+@lua
+class LuaChild extends LuaBase {
+	protected int extra;
+
+	public LuaChild() {
+		extra = 0;
+	}
+
+	@preLocked
+	public native void setExtra(int value);
+
+	public native int getExtra();
+}

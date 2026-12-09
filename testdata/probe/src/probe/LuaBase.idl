@@ -1,0 +1,67 @@
+package probe;
+
+import engine.core.ManagedObject;
+import system.util.Vector;
+
+// Probe coverage for the `@lua` wrapper rules taken from the Java
+// compiler's LuaWrapperMachine:
+//
+//   - Lock guard: `Locker _guard(realObject);` is emitted before the call
+//     iff the method is `@preLocked` (setLevel, rename) — nothing to do
+//     with parameter or return types (setPlain has the same shape and
+//     gets none).
+//   - Method filter: only explicitly `public` methods are wrapped.
+//     `finalize`, `@nonLua`, protected, private and no-keyword (private)
+//     methods are left out.
+//   - Overloads share one wrapper that dispatches on the Lua types of
+//     the arguments, last argument first (lookup, mixed, either).
+//     Branch order is the Java HashMap's: userdata, number, void,
+//     boolean, string, integer.
+//   - `@weakReference` returns are upgraded with `.get()`.
+//   - A generic-typed parameter cannot be marshalled: empty body.
+@lua
+class LuaBase extends ManagedObject {
+	protected int level;
+
+	public native void setPlain(int value);
+
+	@preLocked
+	public native void setLevel(int value);
+
+	@preLocked
+	public native boolean rename(final string name, ManagedObject who);
+
+	public native int lookup(int index);
+
+	public native int lookup(final string key);
+
+	public native int lookup(ManagedObject obj);
+
+	public native void mixed();
+
+	public native void mixed(boolean flag);
+
+	public native void mixed(float ratio, int count);
+
+	public native void either(int whole);
+
+	public native void either(float part);
+
+	@weakReference
+	public native ManagedObject getWeakOwner();
+
+	public native unicode getTitle();
+
+	public native void takeList(Vector<int> values);
+
+	@nonLua
+	public native void hiddenFromLua();
+
+	protected native void protectedMethod();
+
+	private native void privateMethod();
+
+	native void defaultVisibilityMethod();
+
+	public native void finalize();
+}

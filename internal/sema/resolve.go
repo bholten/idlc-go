@@ -58,8 +58,6 @@ func Resolve(f *parser.File) (*Model, error) {
 	classIsDirty := hasAnnotation(f.Class.Annotations, "dirty")
 
 	// Lower members in source order.
-	firstSeedAssigned := false
-
 	for _, mem := range f.Class.Members {
 		switch v := mem.(type) {
 		case *parser.Field:
@@ -77,15 +75,14 @@ func Resolve(f *parser.File) (*Model, error) {
 			}
 			meth.RPCName = rpcSymbol(meth.Name, meth.Params)
 
-			// First emittable RPC method gets an explicit seed if the
-			// legacy CSV has one. Subsequent methods are sequential
-			// auto-incremented C++ enum values.
-			if !meth.IsLocal && !firstSeedAssigned {
-				if seed, ok := LookupSeed(pkgParts, className, meth.Name, meth.Params); ok {
-					seed := seed
-					meth.RPCSeed = &seed
-				}
-				firstSeedAssigned = true
+			// The RPC enum is seeded with the CRC of the class name, but
+			// only when the first declared method is itself distributed
+			// (StubMachine.java: `if (i == 0)` inside the distributed-only
+			// loop). Otherwise the enum has no explicit value and starts
+			// at 0. Later entries auto-increment.
+			if len(m.Class.Methods) == 0 && meth.IsDistributed() {
+				seed := hash.NameHash(className)
+				meth.RPCSeed = &seed
 			}
 			m.Class.Methods = append(m.Class.Methods, meth)
 		}
@@ -144,6 +141,8 @@ func lowerMethod(m *parser.Method) Method {
 		IsWeakReference:               hasAnnotation(m.Annotations, "weakReference"),
 		IsDereferenced:                hasAnnotation(m.Annotations, "dereferenced"),
 		IsMock:                        hasAnnotation(m.Annotations, "mock"),
+		IsAsync:                       hasAnnotation(m.Annotations, "async"),
+		IsNonLua:                      hasAnnotation(m.Annotations, "nonLua"),
 		RawTemplate:                   annotationArg(m.Annotations, "rawTemplate", "value"),
 		IsNative:                      m.Native,
 		IsAbstract:                    m.Abstract,

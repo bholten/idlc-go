@@ -29,6 +29,7 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -216,10 +217,16 @@ func runHash(args []string, stdout, stderr io.Writer) int {
 //     <sd>/<outdir>/<pkg>/...; without, output lands alongside the
 //     .idl at <sd>/<pkg>/ (engine3's checked-in autogen layout).
 //
-// `-rbcpp` and `-rb` are parsed but ignored — they're rebuild markers
-// and we don't track output timestamps anyway. `-noprelocks` and
-// `-nomocks` are recognised; `-nomocks` is honored, `-noprelocks` is
-// not yet.
+// Outputs are only replaced when their content changes, so an
+// unchanged header keeps its mtime and does not trigger C++ rebuilds.
+// `-rbcpp` additionally forces the `.cpp` to be rewritten every time:
+// Core3's CMake declares the `.cpp` as the output of the IDL rule, so
+// it has to end up newer than the `.idl` or the rule re-runs forever.
+// `-rb` is accepted for compatibility; every source is always
+// regenerated, so it has nothing to add.
+//
+// `-nomocks` drops `@mock` generation; `-noprelocks` drops the
+// stub-side `@preLocked` / `@argNpreLocked` assertions.
 //
 // The registry is populated by scanning every `.idl` under `-sd` and
 // `-cp` (engine3 source). This is a coarse approximation: every IDL
@@ -249,16 +256,16 @@ func runJARCompat(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&cp, "cp", "", "classpath (engine3 source dir)")
 	fs.StringVar(&sd, "sd", "", "source dir (root for the IDL arg)")
 	fs.BoolVar(&silence, "silence", false, "suppress info output")
-	fs.BoolVar(&rbcpp, "rbcpp", false, "rebuild C++ mode (default + only mode)")
-	fs.BoolVar(&rb, "rb", false, "rebuild marker (engine3 dir-walk variant); no-op")
-	fs.BoolVar(&noPreLocks, "noprelocks", false, "disable @preLocked asserts (NOT YET HONORED)")
+	fs.BoolVar(&rbcpp, "rbcpp", false, "always rewrite the .cpp, even when unchanged")
+	fs.BoolVar(&rb, "rb", false, "rebuild marker; accepted for compatibility")
+	fs.BoolVar(&noPreLocks, "noprelocks", false, "disable @preLocked / @argNpreLocked asserts")
 	fs.BoolVar(&noMocks, "nomocks", false, "disable @mock class generation")
 
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 
-	_, _ = rbcpp, rb
+	_ = rb
 
 	if outdir == "" {
 		outdir = odAlias
@@ -274,8 +281,11 @@ func runJARCompat(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	if noPreLocks && !silence {
-		fmt.Fprintln(stderr, "idlc-go: -noprelocks recognised but not yet honored — output may differ from JAR")
+	opts := compileOpts{
+		noMocks:    noMocks,
+		noPreLocks: noPreLocks,
+		forceCpp:   rbcpp,
+		silence:    silence,
 	}
 
 	reg, regErr := buildRegistry(sd, cp)
@@ -293,7 +303,7 @@ func runJARCompat(args []string, stdout, stderr io.Writer) int {
 			return 2
 		}
 
-		return compileOne(positional, sd, outdir, reg, noMocks, silence, stdout, stderr)
+		return compileOne(positional, sd, cp, outdir, reg, opts, stdout, stderr)
 	}
 
 	// Directory-walk mode (engine3 invocation pattern). Positional is
@@ -315,7 +325,7 @@ func runJARCompat(args []string, stdout, stderr io.Writer) int {
 	}
 
 	for _, idlRel := range idlPaths {
-		if rc := compileOne(idlRel, sd, outdir, reg, noMocks, silence, stdout, stderr); rc != 0 {
+		if rc := compileOne(idlRel, sd, cp, outdir, reg, opts, stdout, stderr); rc != 0 {
 			return rc
 		}
 	}
@@ -400,19 +410,57 @@ func walkIDLs(sd string) ([]string, error) {
 
 // compileOne resolves and emits one IDL. `idlRel` is relative to sd;
 // `outdir` is relative to sd (or "" to write alongside the .idl).
-func compileOne(idlRel, sd, outdir string, reg *sema.Registry, noMocks, silence bool, stdout, stderr io.Writer) int {
+func compileOne(idlRel, sd, cp, outdir string, reg *sema.Registry, opts compileOpts, stdout, stderr io.Writer) int {
 	idlPath := filepath.Join(sd, idlRel)
 
-	m, err := loadAndResolve(idlPath)
+	src, err := os.ReadFile(idlPath)
 
 	if err != nil {
-		fmt.Fprintf(stderr, "idlc-go: %s: %v\n", idlRel, err)
+		fmt.Fprintf(stderr, "idlc-go: %s: read: %v\n", idlRel, err)
+		return 1
+	}
+
+	f, err := parser.Parse(idlPath, src)
+
+	if err != nil {
+		fmt.Fprintf(stderr, "idlc-go: %s: parse: %v\n", idlRel, err)
+		return 1
+	}
+
+	// Semantic checks come before any output is written: a file with
+	// errors produces nothing, so the build stops at the IDL step.
+	diags := sema.Validate(f, sema.ValidateOptions{
+		FileClassName: strings.TrimSuffix(filepath.Base(idlRel), ".idl"),
+		ResolveImport: importResolver(sd, cp, reg),
+		Registry:      reg,
+	})
+
+	if len(diags) > 0 {
+		for _, d := range diags {
+			fmt.Fprintf(stderr, "%s(%d): %s\n", idlRel, d.Pos.Line, d.Msg)
+		}
+
+		noun := "errors"
+
+		if len(diags) == 1 {
+			noun = "error"
+		}
+
+		fmt.Fprintf(stderr, "%d %s\n", len(diags), noun)
+
+		return 1
+	}
+
+	m, err := sema.Resolve(f)
+
+	if err != nil {
+		fmt.Fprintf(stderr, "idlc-go: %s: resolve: %v\n", idlRel, err)
 		return 1
 	}
 
 	// `-nomocks` strips @mock so no gmock include / Mock<Class> shell
 	// is emitted (mirrors the JAR behavior under -DCOMPILE_TESTS=OFF).
-	if noMocks {
+	if opts.noMocks {
 		m.Class.IsMock = false
 
 		for i := range m.Class.Methods {
@@ -426,6 +474,8 @@ func compileOne(idlRel, sd, outdir string, reg *sema.Registry, noMocks, silence 
 	// ZoneManager.idl` declares `package server.zone.manager` — JAR
 	// uses the file path for output, package only for the C++
 	// namespace).
+	m.NoPreLockAsserts = opts.noPreLocks
+
 	pkgDir := path.Dir(filepath.ToSlash(idlRel))
 
 	if pkgDir == "." {
@@ -466,25 +516,126 @@ func compileOne(idlRel, sd, outdir string, reg *sema.Registry, noMocks, silence 
 		return 1
 	}
 
-	if err := os.WriteFile(filepath.Join(outRoot, m.HeaderPath), headerBytes, 0o644); err != nil {
+	// The header is replaced only when its content changed: everything
+	// that includes it would otherwise recompile for nothing.
+	headerWritten, err := writeOutput(filepath.Join(outRoot, m.HeaderPath), headerBytes, false)
+
+	if err != nil {
 		fmt.Fprintf(stderr, "idlc-go: write header: %v\n", err)
 		return 1
 	}
 
-	if err := os.WriteFile(filepath.Join(outRoot, m.SourcePath), sourceBytes, 0o644); err != nil {
+	sourceWritten, err := writeOutput(filepath.Join(outRoot, m.SourcePath), sourceBytes, opts.forceCpp)
+
+	if err != nil {
 		fmt.Fprintf(stderr, "idlc-go: write source: %v\n", err)
 		return 1
 	}
 
-	if !silence {
+	if !opts.silence {
+		verb := "unchanged"
+
+		if headerWritten || sourceWritten {
+			verb = "wrote"
+		}
+
 		if outdir == "" {
-			fmt.Fprintf(stdout, "wrote %s\n", m.HeaderPath)
+			fmt.Fprintf(stdout, "%s %s\n", verb, m.HeaderPath)
 		} else {
-			fmt.Fprintf(stdout, "wrote %s/%s\n", outdir, m.HeaderPath)
+			fmt.Fprintf(stdout, "%s %s/%s\n", verb, outdir, m.HeaderPath)
 		}
 	}
 
 	return 0
+}
+
+// importResolver returns the lookup Validate uses for `import` and
+// `include` paths. A dotted path `a.b.C` resolves when `a/b/C.idl` or
+// `a/b/C.h` exists under the source dir or the classpath, in that
+// order — the same search the Java compiler does. An IDL that exists
+// but failed to parse counts as unresolved, with the parse error.
+func importResolver(sd, cp string, reg *sema.Registry) func(string) error {
+	return func(qname string) error {
+		rel := filepath.FromSlash(strings.ReplaceAll(qname, ".", "/"))
+
+		for _, root := range []string{sd, cp} {
+			if root == "" {
+				continue
+			}
+
+			idl := filepath.Join(root, rel+".idl")
+
+			if _, err := os.Stat(idl); err == nil {
+				if perr := reg.ParseError(idl); perr != nil {
+					return fmt.Errorf("%s has errors: %v", idl, perr)
+				}
+
+				return nil
+			}
+
+			if _, err := os.Stat(filepath.Join(root, rel+".h")); err == nil {
+				return nil
+			}
+		}
+
+		return fmt.Errorf("no %s.idl or %s.h on the source path", filepath.ToSlash(rel), filepath.ToSlash(rel))
+	}
+}
+
+// compileOpts carries the JAR-compat flags that affect one compile.
+type compileOpts struct {
+	noMocks    bool // -nomocks
+	noPreLocks bool // -noprelocks
+	forceCpp   bool // -rbcpp: rewrite the .cpp even when unchanged
+	silence    bool // -silence
+}
+
+// writeOutput puts data at path, leaving an existing file with the
+// same content untouched (mtime included) unless force is set. The
+// write goes through a temporary file in the same directory and a
+// rename, so a reader never sees a half-written output. Reports
+// whether the file was written.
+func writeOutput(path string, data []byte, force bool) (bool, error) {
+	if !force {
+		if existing, err := os.ReadFile(path); err == nil && bytes.Equal(existing, data) {
+			return false, nil
+		}
+	}
+
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp*")
+
+	if err != nil {
+		return false, err
+	}
+
+	tmpName := tmp.Name()
+
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+
+		return false, err
+	}
+
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+
+		return false, err
+	}
+
+	if err := os.Chmod(tmpName, 0o644); err != nil {
+		os.Remove(tmpName)
+
+		return false, err
+	}
+
+	if err := os.Rename(tmpName, path); err != nil {
+		os.Remove(tmpName)
+
+		return false, err
+	}
+
+	return true, nil
 }
 
 func loadAndResolve(idlPath string) (*sema.Model, error) {

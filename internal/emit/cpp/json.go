@@ -12,11 +12,11 @@ import (
 // `j["_className"] = _className;` line; non-root classes call parent
 // first and only emit the per-class object.
 //
-// Empty-class quirk: when the class has no serializable fields the JAR
-// declares the local `thisObject` but never assigns it to `j`. Faithfully
-// reproduced — verified against engine3's Facade.cpp, where the @json
-// class has zero fields and the writeJSON body ends without a
-// `j["Facade"] = thisObject;` line.
+// The per-class object is assigned into `j` whenever the class declares
+// any member at all — transient fields and constants count, even though
+// they contribute no keys (ImplementationMachine.java gates on
+// `!members.isEmpty()`). Only a class with zero members (engine3's
+// Facade) leaves `thisObject` unassigned.
 func emitImplWriteJSON(w io.Writer, c sema.Class) {
 	fmt.Fprintf(w, "void %s::writeJSON(nlohmann::json& j) {\n", c.ImplName)
 
@@ -32,7 +32,7 @@ func emitImplWriteJSON(w io.Writer, c sema.Class) {
 		fmt.Fprintf(w, "\tthisObject[%q] = %s;\n\n", f.Name, f.Name)
 	}
 
-	if len(fields) > 0 {
+	if len(c.Fields) > 0 {
 		fmt.Fprintf(w, "\tj[%q] = thisObject;\n", c.Name)
 	}
 
@@ -45,9 +45,8 @@ func emitImplWriteJSON(w io.Writer, c sema.Class) {
 
 // emitPODWriteJSON writes FooPOD::writeJSON, gated on @json. POD field
 // access is guarded by `if (field)` and emits `field.value()`. Root
-// behavior mirrors emitImplWriteJSON. Same empty-class quirk applies:
-// the `j[ClassName] = thisObject;` line is skipped when the class has
-// no serializable fields.
+// behavior mirrors emitImplWriteJSON, including the "any member" gate on
+// the `j[ClassName] = thisObject;` line.
 func emitPODWriteJSON(w io.Writer, c sema.Class) {
 	fmt.Fprintf(w, "void %s::writeJSON(nlohmann::json& j) {\n", c.POD)
 
@@ -64,7 +63,7 @@ func emitPODWriteJSON(w io.Writer, c sema.Class) {
 		fmt.Fprintf(w, "\t\tthisObject[%q] = %s.value();\n\n", f.Name, f.Name)
 	}
 
-	if len(fields) > 0 {
+	if len(c.Fields) > 0 {
 		fmt.Fprintf(w, "\tj[%q] = thisObject;\n", c.Name)
 	}
 

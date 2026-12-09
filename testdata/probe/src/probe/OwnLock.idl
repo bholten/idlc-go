@@ -1,0 +1,21 @@
+package probe;
+
+import engine.core.ManagedObject;
+
+// Probe coverage for a class that declares its own `lock`. The
+// implementation header still declares the lock-family delegates the
+// IDL did not declare (rlock, wlock, runlock), but none of the delegate
+// bodies are emitted — the class is managing its own locking.
+class OwnLock extends ManagedObject {
+	protected int value;
+
+	public OwnLock() {
+		value = 0;
+	}
+
+	public native void lock(boolean doLock = true);
+
+	public native void unlock(boolean doLock = true);
+
+	public native int getValue();
+}

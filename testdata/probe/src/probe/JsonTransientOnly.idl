@@ -1,0 +1,17 @@
+package probe;
+
+import engine.core.ManagedObject;
+
+// Probe coverage for the `@json` writer on a class whose only member is
+// transient. Nothing is serialized, but the class does have a member,
+// so `j["JsonTransientOnly"] = thisObject;` is still emitted.
+@json
+class JsonTransientOnly extends ManagedObject {
+	protected transient int scratch;
+
+	public JsonTransientOnly() {
+		scratch = 0;
+	}
+
+	public native int getScratch();
+}

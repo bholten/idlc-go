@@ -1,0 +1,21 @@
+package probe;
+
+import engine.core.ManagedObject;
+
+// Probe coverage for `@async`. The DistributedMethod is constructed
+// with the async flag; a void method also executes with it.
+class Async extends ManagedObject {
+	protected int value;
+
+	public Async() {
+		value = 0;
+	}
+
+	@async
+	public native void fire(int amount);
+
+	@async
+	public native int fireWithResult();
+
+	public native void plain();
+}

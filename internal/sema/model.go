@@ -46,6 +46,12 @@ type Model struct {
 	// == ""` because empty string still defaults to "autogen" for
 	// backward compatibility with golden tests.
 	NoOutdirPrefix bool
+
+	// NoPreLockAsserts suppresses the stub-side lock assertions that
+	// `@preLocked` and `@argNpreLocked` generate (the `-noprelocks`
+	// flag, Core3's `IDL_NOPRELOCKS` option). It does not affect the
+	// Lua wrapper's `Locker` guard, which still needs to take the lock.
+	NoPreLockAsserts bool
 }
 
 // HeaderPrefix returns the path prefix to use in the generated file
@@ -182,6 +188,8 @@ type Method struct {
 	IsWeakReference               bool   // @weakReference — wraps return as ManagedWeakReference<T*>.
 	IsDereferenced                bool   // @dereferenced — return is by-value (no trailing `*`).
 	IsMock                        bool   // @mock on a method — adds `virtual ` to the impl-class header decl so the gmock subclass can override.
+	IsAsync                       bool   // @async — RPC is dispatched asynchronously (`DistributedMethod(this, id, true)`).
+	IsNonLua                      bool   // @nonLua — excluded from the `Lua<Class>` wrapper.
 	RawTemplate                   string // @rawTemplate(value="...") on a method — return type pastes inner: `Head<inner >*`.
 
 	// Source modifiers.
@@ -193,10 +201,30 @@ type Method struct {
 	Body *parser.Body
 
 	RPCName string  // RPC_SETSTRING__STRING_
-	RPCSeed *uint32 // explicit enum value, if known via legacy CSV
+	RPCSeed *uint32 // explicit enum value: CRC of the class name, set on the first declared method when it is distributed
 }
 
 func (m Method) IsVoid() bool { return m.Return.Name == "void" }
+
+// IsPublic reports whether the method was declared with an explicit
+// `public`. A method with no visibility keyword is private — the Java
+// compiler's modifier set starts out private (ModifiersSym.java).
+func (m Method) IsPublic() bool { return m.Visibility == parser.Public }
+
+// IsDistributed reports whether the method is reachable over RPC: it
+// gets a stub method, an RPC enum entry and an adapter case. Mirrors
+// MethodSym.isDistributed(): explicitly public and not `@local`.
+func (m Method) IsDistributed() bool { return m.IsPublic() && !m.IsLocal }
+
+// EffectiveVisibility maps the IDL's "no keyword" visibility to
+// private, which is what it means for class members.
+func (m Method) EffectiveVisibility() parser.Visibility {
+	if m.Visibility == parser.VisDefault {
+		return parser.Private
+	}
+
+	return m.Visibility
+}
 
 type Ctor struct {
 	Name   string

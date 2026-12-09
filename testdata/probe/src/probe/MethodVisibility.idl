@@ -1,0 +1,23 @@
+package probe;
+
+import engine.core.ManagedObject;
+
+// Probe coverage for method visibility and the RPC enum seed.
+//
+// A method with no visibility keyword is PRIVATE: it gets an
+// implementation-class declaration (in a `private:` section) and
+// nothing else — no stub method, no RPC enum entry, no adapter case.
+//
+// The first declared method (`first`) is public and not `@local`, so
+// the RPC enum is seeded with CRC-32/BZIP2("MethodVisibility").
+class MethodVisibility extends ManagedObject {
+	protected int value;
+
+	public native int first();
+
+	native int defaultVisibilityNative(int arg);
+
+	public native void second();
+
+	native void defaultVisibilityLast();
+}
